@@ -158,6 +158,7 @@ export default function DealTimelinePane({
     null
   );
   const [formError, setFormError] = useState<string | null>(null);
+  const [objectionError, setObjectionError] = useState<string | null>(null);
   const [extractInfo, setExtractInfo] = useState<{
     mode: string;
     modelUsed: string;
@@ -195,48 +196,12 @@ export default function DealTimelinePane({
   );
   const [inlineTacticDraft, setInlineTacticDraft] = useState('');
 
-  useEffect(() => {
-    setFormError(null);
-    setExtractInfo(null);
-    setResolvesObjectionId('');
-    setEditingTacticObjId(null);
-  }, [selectedAccountId]);
-
   const regenerateRequestId = () => {
     if (typeof crypto !== 'undefined' && crypto.randomUUID) {
       setClientRequestId(crypto.randomUUID());
     } else {
       setClientRequestId(`${Date.now()}-${Math.random()}`);
     }
-  };
-
-  const fillSampleCall = () => {
-    if (!activeAccount) return;
-    const primary =
-      activeAccount.stakeholders.find((s) => s.stance === 'blocker') ??
-      activeAccount.stakeholders[0];
-    setEntryTab('form');
-    setTitle('Executive Alignment & Blocker Resolution Check-In');
-    setStakeholderName(primary?.name ?? 'Alex Rivera');
-    setStakeholderRole(primary?.role ?? 'VP Finance');
-    setSummary(
-      `Walked ${primary?.name ?? 'stakeholder'} through targeted resolution brief, confirmed deployment timeline, and aligned on commercial terms.`
-    );
-    setPricingDiscussed(`${activeAccount.dealValueArr} annual commitment`);
-    setObjectionRaised(
-      'Requested written SLA credit protection and 30-day implementation milestone guarantee.'
-    );
-    setObjectionCategory('procurement_legal');
-    setTacticUsed(
-      'Provided pre-approved SLA addendum paired with 2-week phased onboarding checklist.'
-    );
-    setOutcome('Stakeholder cleared commercial review pending final signature.');
-    setNextStep('Send DocuSign order form for target quarter close.');
-    setResolvesObjectionId('');
-    setPromoteToPlaybook(true);
-    setExtractInfo(null);
-    setFormError(null);
-    regenerateRequestId();
   };
 
   const resetForm = () => {
@@ -255,6 +220,77 @@ export default function DealTimelinePane({
     setResolvesObjectionId('');
     setResolutionStatus('closed');
     setPromoteToPlaybook(false);
+    setExtractInfo(null);
+    setFormError(null);
+    regenerateRequestId();
+  };
+
+  useEffect(() => {
+    setRawText('');
+    setSavedTranscript(undefined);
+    setTitle('');
+    setStakeholderName('');
+    setStakeholderRole('');
+    setSummary('');
+    setOutcome('');
+    setPricingDiscussed('');
+    setObjectionRaised('');
+    setObjectionCategory('procurement_legal');
+    setTacticUsed('');
+    setNextStep('');
+    setResolvesObjectionId('');
+    setResolutionStatus('closed');
+    setPromoteToPlaybook(false);
+    setExtractInfo(null);
+    setFormError(null);
+    setObjectionError(null);
+    setEditingTacticObjId(null);
+    setInlineTacticDraft('');
+    if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+      setClientRequestId(crypto.randomUUID());
+    } else {
+      setClientRequestId(`${Date.now()}-${Math.random()}`);
+    }
+  }, [selectedAccountId]);
+
+  const fillSampleCall = () => {
+    if (!activeAccount) return;
+    const primary =
+      activeAccount.stakeholders.find((s) => s.stance === 'blocker') ??
+      activeAccount.stakeholders[0];
+    const buyerName = primary?.name ?? 'Alex Rivera';
+    const buyerRole = primary?.role ?? 'VP Finance';
+
+    if (entryTab === 'transcript') {
+      const sampleTranscript = [
+        `${buyerName} (${buyerRole}): Before we sign off on ${activeAccount.dealValueArr}, we need written SLA credit protection and a clear 30-day implementation milestone plan.`,
+        `AE: We can attach our pre-approved SLA addendum paired with a 2-week phased onboarding checklist so your team stays on track for ${activeAccount.targetCloseQuarter}.`,
+        `${buyerName} (${buyerRole}): That works for commercial review. Send the DocuSign order form and SLA addendum after this call.`,
+      ].join('\n');
+      setRawText(sampleTranscript);
+      setExtractInfo(null);
+      setFormError(null);
+      return;
+    }
+
+    setTitle('Executive Alignment & Blocker Resolution Check-In');
+    setStakeholderName(buyerName);
+    setStakeholderRole(buyerRole);
+    setSummary(
+      `Walked ${buyerName} through targeted resolution brief, confirmed deployment timeline, and aligned on commercial terms.`
+    );
+    setPricingDiscussed(`${activeAccount.dealValueArr} annual commitment`);
+    setObjectionRaised(
+      'Requested written SLA credit protection and 30-day implementation milestone guarantee.'
+    );
+    setObjectionCategory('procurement_legal');
+    setTacticUsed(
+      'Provided pre-approved SLA addendum paired with 2-week phased onboarding checklist.'
+    );
+    setOutcome('Stakeholder cleared commercial review pending final signature.');
+    setNextStep('Send DocuSign order form for target quarter close.');
+    setResolvesObjectionId('');
+    setPromoteToPlaybook(true);
     setExtractInfo(null);
     setFormError(null);
     regenerateRequestId();
@@ -411,11 +447,27 @@ export default function DealTimelinePane({
   const handlePatchObjectionStatus = async (
     obj: DealObjection,
     nextStatus: ObjectionStatus,
-    tactic?: string
+    tactic?: string,
+    callNumber?: number
   ) => {
     if (!activeAccount) return;
     setUpdatingObjectionId(obj.id);
+    setObjectionError(null);
     try {
+      const bodyPayload: {
+        status: ObjectionStatus;
+        resolutionTactic?: string;
+        callNumber?: number;
+      } = {
+        status: nextStatus,
+      };
+      if (tactic !== undefined) {
+        bodyPayload.resolutionTactic = tactic.trim();
+      }
+      if (callNumber !== undefined) {
+        bodyPayload.callNumber = callNumber;
+      }
+
       const response = await fetch(
         `/api/accounts/${encodeURIComponent(
           activeAccount.id
@@ -423,16 +475,13 @@ export default function DealTimelinePane({
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            status: nextStatus,
-            resolutionTactic: tactic?.trim() || undefined,
-          }),
+          body: JSON.stringify(bodyPayload),
         }
       );
 
       const data = await response.json();
       if (!response.ok) {
-        setFormError(data.error ?? 'Failed to update objection status.');
+        setObjectionError(data.error ?? 'Failed to update objection status.');
         return;
       }
 
@@ -445,7 +494,7 @@ export default function DealTimelinePane({
         warnings: Array.isArray(data.warnings) ? data.warnings : [],
       });
     } catch (error) {
-      setFormError(
+      setObjectionError(
         error instanceof Error
           ? error.message
           : 'Network error while updating objection.'
@@ -488,7 +537,7 @@ export default function DealTimelinePane({
         role="tab"
         aria-selected={selected}
         onClick={() => onSelectAccount(account.id)}
-        className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors ${
+        className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left transition-colors ${
           selected
             ? 'border-emerald-500/40 bg-emerald-500/10'
             : 'border-white/[0.08] bg-zinc-900/60 hover:bg-zinc-900'
@@ -572,7 +621,7 @@ export default function DealTimelinePane({
         <div
           role="tablist"
           aria-label="Select Deal Account"
-          className="pane-scroll mt-3 max-h-48 space-y-2.5 overflow-y-auto pr-0.5"
+          className="pane-scroll mt-2.5 max-h-[260px] space-y-2 overflow-y-auto pr-0.5"
         >
           <div>
             <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-emerald-300/90">
@@ -596,7 +645,7 @@ export default function DealTimelinePane({
             <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-slate-300">
               <span>Example Deals ({exampleDeals.length})</span>
             </div>
-            <div className="space-y-1.5">
+            <div className="space-y-1">
               {exampleDeals.map(renderAccountRow)}
             </div>
           </div>
@@ -604,7 +653,7 @@ export default function DealTimelinePane({
       </div>
 
       {/* Segmented Rail Tabs */}
-      <div className="border-b border-white/[0.08] px-4 py-2">
+      <div className="shrink-0 border-b border-white/[0.08] px-4 py-2">
         <div
           role="tablist"
           aria-label="Account sections"
@@ -634,13 +683,13 @@ export default function DealTimelinePane({
                 : 'text-zinc-400 hover:text-zinc-200'
             }`}
           >
-            Call Timeline ({Math.min(activeAccount.calls.length, stageCallLimit)})
+            Call Timeline ({activeCallsCount})
           </button>
         </div>
       </div>
 
       {/* Scrollable Account Details */}
-      <div className="pane-scroll flex-1 space-y-4 overflow-y-auto p-4 lg:max-h-[calc(100vh-240px)]">
+      <div className="pane-scroll min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
         {railTab === 'brief' && (
           <>
         {/* Account Overview */}
@@ -755,6 +804,18 @@ export default function DealTimelinePane({
               Objections Tracker ({activeAccount.objections.length})
             </h3>
           </div>
+          {objectionError && (
+            <div
+              role="alert"
+              className="mb-2 flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-xs text-rose-200"
+            >
+              <AlertCircle
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400"
+                aria-hidden="true"
+              />
+              <span>{objectionError}</span>
+            </div>
+          )}
           {activeAccount.objections.length === 0 ? (
             <p className="rounded-xl border border-dashed border-slate-800 bg-slate-900/30 p-2.5 text-[11px] text-slate-400">
               No objections logged yet. Track objections when logging a call.
@@ -845,7 +906,16 @@ export default function DealTimelinePane({
                                   type="button"
                                   disabled={isBusyObj}
                                   onClick={() =>
-                                    handlePatchObjectionStatus(obj, st)
+                                    handlePatchObjectionStatus(
+                                      obj,
+                                      st,
+                                      undefined,
+                                      !isUserDeal &&
+                                        effectiveStageLimit <
+                                          activeAccount.calls.length
+                                        ? effectiveStageLimit
+                                        : undefined
+                                    )
                                   }
                                   className={`rounded-md px-2 py-0.5 text-[10px] font-semibold capitalize transition-colors ${
                                     activeBtn
@@ -893,10 +963,15 @@ export default function DealTimelinePane({
                           onClick={() =>
                             handlePatchObjectionStatus(
                               obj,
-                              effectiveStatus === 'open'
+                              effectiveStatus === 'open' &&
+                                inlineTacticDraft.trim().length > 0
                                 ? 'mitigated'
                                 : effectiveStatus,
-                              inlineTacticDraft
+                              inlineTacticDraft,
+                              !isUserDeal &&
+                                effectiveStageLimit < activeAccount.calls.length
+                                ? effectiveStageLimit
+                                : undefined
                             )
                           }
                           className="rounded-lg bg-emerald-500/20 px-2.5 py-1 text-[10px] font-semibold text-emerald-200 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30"

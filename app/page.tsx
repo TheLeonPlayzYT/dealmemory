@@ -31,6 +31,17 @@ interface ToastState {
   message: string;
 }
 
+function formatSyncStatusLabel(status: SyncStatus): string {
+  switch (status) {
+    case 'synced_live':
+      return 'synced to Hindsight';
+    case 'pending_live':
+      return 'saved locally, pending sync';
+    default:
+      return 'saved locally';
+  }
+}
+
 export default function DealMemoryDashboardPage() {
   const [accounts, setAccounts] = useState<DealAccount[]>([]);
   const [archivedCount, setArchivedCount] = useState<number>(0);
@@ -68,6 +79,25 @@ export default function DealMemoryDashboardPage() {
   const [copilotError, setCopilotError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
+  const activeRequestIdRef = useRef<number>(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  const cancelActiveCopilotRequest = useCallback(() => {
+    activeRequestIdRef.current += 1;
+    if (activeAbortRef.current) {
+      activeAbortRef.current.abort();
+      activeAbortRef.current = null;
+    }
+    setIsGenerating(false);
+    setIsComparing(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      activeAbortRef.current?.abort();
+    };
+  }, []);
+
   const loadHealthAndAccounts = useCallback(
     async (withArchived = includeArchived) => {
       try {
@@ -103,6 +133,7 @@ export default function DealMemoryDashboardPage() {
           nextAccounts.length > 0 &&
           !nextAccounts.some((a) => a.id === selectedAccountIdRef.current)
         ) {
+          cancelActiveCopilotRequest();
           setSelectedAccountId(nextAccounts[0].id);
           setSingleResult(null);
           setCompareResults(null);
@@ -117,7 +148,7 @@ export default function DealMemoryDashboardPage() {
         );
       }
     },
-    [includeArchived]
+    [includeArchived, cancelActiveCopilotRequest]
   );
 
   useEffect(() => {
@@ -129,6 +160,7 @@ export default function DealMemoryDashboardPage() {
   }, []);
 
   const handleSelectAccount = (id: AccountId) => {
+    cancelActiveCopilotRequest();
     setSelectedAccountId(id);
     setSingleResult(null);
     setCompareResults(null);
@@ -137,6 +169,7 @@ export default function DealMemoryDashboardPage() {
   };
 
   const handleSelectStage = (stage: StagePreset) => {
+    cancelActiveCopilotRequest();
     setStageCallLimit(stage);
     setSingleResult(null);
     setCompareResults(null);
@@ -145,6 +178,7 @@ export default function DealMemoryDashboardPage() {
   };
 
   const handleAccountCreated = async (account: DealAccount) => {
+    cancelActiveCopilotRequest();
     setIsNewDealModalOpen(false);
     setSelectedAccountId(account.id);
     setSingleResult(null);
@@ -252,6 +286,7 @@ export default function DealMemoryDashboardPage() {
         return;
       }
 
+      cancelActiveCopilotRequest();
       setStageCallLimit(20);
       setSingleResult(null);
       setCompareResults(null);
@@ -339,7 +374,10 @@ export default function DealMemoryDashboardPage() {
     setAccounts((prev) =>
       prev.map((item) => (item.id === account.id ? account : item))
     );
-    if (singleResult || compareResults) {
+    if (
+      account.id === selectedAccountIdRef.current &&
+      (singleResult || compareResults)
+    ) {
       setIsCopilotStale(true);
     }
     await loadHealthAndAccounts(includeArchived);
@@ -348,7 +386,7 @@ export default function DealMemoryDashboardPage() {
       warnings && warnings.length > 0 ? ` (${warnings[0]})` : '';
     showToast({
       type: 'success',
-      message: `Objection "${objection.title}" marked ${objection.status.toUpperCase()} (${syncStatus}).${warnSuffix}`,
+      message: `Objection "${objection.title}" marked ${objection.status.toUpperCase()} (${formatSyncStatusLabel(syncStatus)}).${warnSuffix}`,
     });
   };
 
@@ -356,12 +394,14 @@ export default function DealMemoryDashboardPage() {
     accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null;
 
   const callCopilotApi = async (
-    useMemory: boolean
+    useMemory: boolean,
+    signal: AbortSignal
   ): Promise<CopilotResponse> => {
     const targetAccount = activeAccount;
     const response = await fetch('/api/copilot', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal,
       body: JSON.stringify({
         accountId: targetAccount?.id ?? selectedAccountId,
         taskType,
@@ -382,46 +422,76 @@ export default function DealMemoryDashboardPage() {
   };
 
   const handleGenerateSingle = async () => {
+    cancelActiveCopilotRequest();
+    const reqId = activeRequestIdRef.current;
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
     setIsGenerating(true);
     setCopilotError(null);
-    setCompareResults(null);
 
     try {
-      const result = await callCopilotApi(memoryEnabled);
+      const result = await callCopilotApi(memoryEnabled, controller.signal);
+      if (reqId !== activeRequestIdRef.current) return;
+      setCompareResults(null);
       setSingleResult(result);
       setIsCopilotStale(false);
       await loadHealthAndAccounts(includeArchived);
     } catch (error) {
+      if (
+        reqId !== activeRequestIdRef.current ||
+        (error instanceof DOMException && error.name === 'AbortError')
+      ) {
+        return;
+      }
       setCopilotError(
         error instanceof Error ? error.message : 'Failed to generate response.'
       );
     } finally {
-      setIsGenerating(false);
+      if (reqId === activeRequestIdRef.current) {
+        activeAbortRef.current = null;
+        setIsGenerating(false);
+      }
     }
   };
 
   const handleCompareBeforeAfter = async () => {
+    cancelActiveCopilotRequest();
+    const reqId = activeRequestIdRef.current;
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
     setIsComparing(true);
     setCopilotError(null);
-    setSingleResult(null);
     setMemoryEnabled(true);
 
     try {
       const [offResult, onResult] = await Promise.all([
-        callCopilotApi(false),
-        callCopilotApi(true),
+        callCopilotApi(false, controller.signal),
+        callCopilotApi(true, controller.signal),
       ]);
+      if (reqId !== activeRequestIdRef.current) return;
+      setSingleResult(null);
       setCompareResults({ off: offResult, on: onResult });
       setIsCopilotStale(false);
       await loadHealthAndAccounts(includeArchived);
     } catch (error) {
+      if (
+        reqId !== activeRequestIdRef.current ||
+        (error instanceof DOMException && error.name === 'AbortError')
+      ) {
+        return;
+      }
       setCopilotError(
         error instanceof Error
           ? error.message
           : 'Failed to compare Memory OFF vs Memory ON.'
       );
     } finally {
-      setIsComparing(false);
+      if (reqId === activeRequestIdRef.current) {
+        activeAbortRef.current = null;
+        setIsComparing(false);
+      }
     }
   };
 
@@ -517,7 +587,7 @@ export default function DealMemoryDashboardPage() {
       )}
 
       {/* 3-Pane 100dvh App Shell */}
-      <main className="grid min-h-0 flex-1 grid-cols-1 gap-3 bg-zinc-950 p-3 lg:grid-cols-[320px_minmax(0,1fr)_340px]">
+      <main className="grid min-h-0 flex-1 grid-cols-1 gap-3 bg-zinc-950 p-3 lg:grid-cols-[260px_minmax(0,1fr)_264px] xl:grid-cols-[310px_minmax(0,1fr)_330px]">
         <div className="min-h-0 overflow-hidden rounded-2xl border border-white/[0.08] bg-zinc-900/40">
           <DealTimelinePane
             accounts={accounts}
@@ -543,11 +613,25 @@ export default function DealMemoryDashboardPage() {
             includePlaybook={includePlaybook}
             onToggleIncludePlaybook={setIncludePlaybook}
             taskType={taskType}
-            onChangeTaskType={setTaskType}
+            onChangeTaskType={(nextTaskType) => {
+              setTaskType(nextTaskType);
+              const displayedTask =
+                compareResults?.on.taskType ?? singleResult?.taskType;
+              if (displayedTask && displayedTask !== nextTaskType) {
+                setIsCopilotStale(true);
+              }
+            }}
             memoryEnabled={memoryEnabled}
             onToggleMemory={(enabled) => {
               setMemoryEnabled(enabled);
+              const hadCompare = compareResults !== null;
               setCompareResults(null);
+              if (
+                (singleResult && singleResult.memoryEnabled !== enabled) ||
+                hadCompare
+              ) {
+                setIsCopilotStale(true);
+              }
             }}
             prompt={prompt}
             onChangePrompt={setPrompt}

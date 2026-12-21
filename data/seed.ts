@@ -66,6 +66,7 @@ const RAW_SEED_ACCOUNTS: Array<
         raisedBy: 'Maya Lin (CFO)',
         raisedInCallNumber: 3,
         status: 'mitigated',
+        mitigatedInCallNumber: 3,
         resolutionTactic:
           'Presented 12-month TCO payback model ($245k/yr manual reconciliation savings) and proposed 2-phase ramp rolling Q3 pilot credits into annual commitment.',
       },
@@ -279,6 +280,7 @@ const RAW_SEED_ACCOUNTS: Array<
         raisedBy: 'Marcus Vance (VP Product)',
         raisedInCallNumber: 2,
         status: 'mitigated',
+        mitigatedInCallNumber: 2,
         resolutionTactic: 'Mapped parallel sandbox-to-prod cutover milestones starting Oct 10.',
       },
     ],
@@ -455,6 +457,7 @@ const RAW_SEED_ACCOUNTS: Array<
         raisedBy: 'Linda Cho (VP Compliance & Legal)',
         raisedInCallNumber: 4,
         status: 'mitigated',
+        mitigatedInCallNumber: 5,
         resolutionTactic:
           'Delivered pre-redlined HIPAA BAA addendum with 30-day subprocessor notice and zero-training covenant.',
       },

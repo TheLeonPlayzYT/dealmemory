@@ -18,7 +18,8 @@ export async function GET() {
   const store = getStoreState();
   const diagnostics = getStorageDiagnostics();
 
-  const totalCalls = store.accounts.reduce(
+  const activeAccounts = store.accounts.filter((account) => !account.archived);
+  const totalCalls = activeAccounts.reduce(
     (sum, account) => sum + account.calls.length,
     0
   );
@@ -44,14 +45,16 @@ export async function GET() {
       lastError: groqTelemetry.lastError,
     },
     store: {
-      accountCount: store.accounts.length,
+      accountCount: activeAccounts.length,
       totalCalls,
       lastSeedMode: store.lastSeedMode,
       hindsightSeededAt: store.hindsightSeededAt,
     },
     storage: {
+      driver: diagnostics.driver,
       dataDir: diagnostics.dataDir,
       schemaVersion: diagnostics.schemaVersion,
+      lastSavedAt: diagnostics.lastSavedAt,
       exampleAccountCount: diagnostics.exampleAccountCount,
       customAccountCount: diagnostics.customAccountCount,
       archivedAccountCount: diagnostics.archivedAccountCount,

@@ -99,6 +99,15 @@ export async function PATCH(
     );
   }
 
+  if (!updated.changed) {
+    return NextResponse.json({
+      objection: updated.objection,
+      account: updated.account,
+      syncStatus: updated.objection.syncStatus ?? 'fallback_only',
+      warnings: [],
+    });
+  }
+
   const warnings: string[] = [];
   const configured = isHindsightConfigured();
   const retainRes = await retainObjectionStatus(

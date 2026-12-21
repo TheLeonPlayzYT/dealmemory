@@ -28,6 +28,7 @@ export interface DealMemoryStoreState {
   lastSeedMode: SeedStatusMode;
   seededStage?: 1 | 5 | 20 | null;
   hindsightSeededAt: string | null;
+  lastSavedAt?: string | null;
   lastWriteError?: string | null;
   corruptRecoveryWarning?: string | null;
 }
@@ -75,9 +76,11 @@ export interface PendingSyncSummary {
 }
 
 export interface StorageDiagnostics {
+  driver: string;
   dataDir: string;
   filePath: string;
   schemaVersion: number;
+  lastSavedAt: string | null;
   exampleAccountCount: number;
   customAccountCount: number;
   archivedAccountCount: number;
@@ -117,6 +120,7 @@ function createInitialStoreState(
     lastSeedMode: 'not_seeded',
     seededStage: null,
     hindsightSeededAt: null,
+    lastSavedAt: null,
     lastWriteError: null,
     corruptRecoveryWarning,
   };
@@ -196,6 +200,8 @@ function hydrateEnvelope(raw: unknown): DealMemoryStoreState {
     seededStage,
     hindsightSeededAt:
       typeof obj.hindsightSeededAt === 'string' ? obj.hindsightSeededAt : null,
+    lastSavedAt:
+      typeof obj.lastSavedAt === 'string' ? obj.lastSavedAt : null,
     lastWriteError:
       typeof obj.lastWriteError === 'string' ? obj.lastWriteError : null,
     corruptRecoveryWarning:
@@ -243,7 +249,8 @@ async function persistStoreState(state: DealMemoryStoreState): Promise<void> {
     `dealmemory.json.tmp-${process.pid}-${seq}`
   );
 
-  const payload = JSON.stringify(state, null, 2);
+  const nextSavedAt = new Date().toISOString();
+  const payload = JSON.stringify({ ...state, lastSavedAt: nextSavedAt }, null, 2);
 
   try {
     await fsPromises.writeFile(tmpPath, payload, 'utf8');
@@ -254,6 +261,7 @@ async function persistStoreState(state: DealMemoryStoreState): Promise<void> {
     for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
       try {
         await fsPromises.rename(tmpPath, filePath);
+        state.lastSavedAt = nextSavedAt;
         state.lastWriteError = null;
         return;
       } catch (err) {
@@ -282,6 +290,24 @@ async function persistStoreState(state: DealMemoryStoreState): Promise<void> {
   }
 }
 
+async function commitWithRollback<T>(
+  state: DealMemoryStoreState,
+  mutate: (draft: DealMemoryStoreState) => T
+): Promise<T> {
+  const draft = structuredClone(state);
+  const result = mutate(draft);
+  try {
+    await persistStoreState(draft);
+  } catch (err) {
+    state.lastWriteError =
+      err instanceof Error ? err.message : String(err);
+    throw err;
+  }
+  globalThis.__dealMemoryStore = draft;
+  globalThis.__dealMemoryStorePath = getStoreFilePath();
+  return result;
+}
+
 function loadOrInitializeStoreSync(): DealMemoryStoreState {
   const filePath = getStoreFilePath();
 
@@ -296,6 +322,13 @@ function loadOrInitializeStoreSync(): DealMemoryStoreState {
       const rawText = fs.readFileSync(filePath, 'utf8');
       const parsed = JSON.parse(rawText) as unknown;
       state = hydrateEnvelope(parsed);
+      if (!state.lastSavedAt) {
+        try {
+          state.lastSavedAt = fs.statSync(filePath).mtime.toISOString();
+        } catch {
+          // ignore stat error
+        }
+      }
     } catch {
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
       const corruptPath = path.join(
@@ -382,36 +415,37 @@ export function getPatterns(): CrossDealPattern[] {
 export async function createUserAccount(
   input: CreateUserAccountInput
 ): Promise<DealAccount> {
-  return withStoreLock(async (state) => {
-    const now = new Date().toISOString();
-    const id = slugifyAccountId(
-      input.name,
-      state.accounts.map((a) => a.id)
-    );
+  return withStoreLock(async (state) =>
+    commitWithRollback(state, (draft) => {
+      const now = new Date().toISOString();
+      const id = slugifyAccountId(
+        input.name,
+        draft.accounts.map((a) => a.id)
+      );
 
-    const account: DealAccount = {
-      id,
-      name: input.name.trim(),
-      industry: input.industry.trim(),
-      stage: 'Discovery',
-      dealValueArr: input.dealValueArr?.trim() || 'TBD',
-      targetCloseQuarter: input.targetCloseQuarter?.trim() || 'TBD',
-      summary:
-        input.summary?.trim() ||
-        `Active ${input.industry.trim()} deal opportunity for ${input.name.trim()}.`,
-      origin: 'user',
-      archived: false,
-      createdAt: now,
-      updatedAt: now,
-      stakeholders: [],
-      objections: [],
-      calls: [],
-    };
+      const account: DealAccount = {
+        id,
+        name: input.name.trim(),
+        industry: input.industry.trim(),
+        stage: 'Discovery',
+        dealValueArr: input.dealValueArr?.trim() || 'TBD',
+        targetCloseQuarter: input.targetCloseQuarter?.trim() || 'TBD',
+        summary:
+          input.summary?.trim() ||
+          `Active ${input.industry.trim()} deal opportunity for ${input.name.trim()}.`,
+        origin: 'user',
+        archived: false,
+        createdAt: now,
+        updatedAt: now,
+        stakeholders: [],
+        objections: [],
+        calls: [],
+      };
 
-    state.accounts.push(account);
-    await persistStoreState(state);
-    return account;
-  });
+      draft.accounts.push(account);
+      return account;
+    })
+  );
 }
 
 export async function setAccountArchived(
@@ -422,18 +456,20 @@ export async function setAccountArchived(
   | { ok: false; code: 'not_found' | 'forbidden' }
 > {
   return withStoreLock(async (state) => {
-    const account = state.accounts.find((item) => item.id === accountId);
-    if (!account) {
+    const existing = state.accounts.find((item) => item.id === accountId);
+    if (!existing) {
       return { ok: false, code: 'not_found' };
     }
-    if (account.origin === 'example') {
+    if (existing.origin === 'example') {
       return { ok: false, code: 'forbidden' };
     }
 
-    account.archived = archived;
-    account.updatedAt = new Date().toISOString();
-    await persistStoreState(state);
-    return { ok: true, account };
+    return commitWithRollback(state, (draft) => {
+      const account = draft.accounts.find((item) => item.id === accountId)!;
+      account.archived = archived;
+      account.updatedAt = new Date().toISOString();
+      return { ok: true as const, account };
+    });
   });
 }
 
@@ -441,12 +477,13 @@ export async function addPattern(
   pattern: CrossDealPattern
 ): Promise<CrossDealPattern[]> {
   return withStoreLock(async (state) => {
-    const exists = state.patterns.some((p) => p.id === pattern.id);
-    if (!exists) {
-      state.patterns.push(pattern);
-      await persistStoreState(state);
+    if (state.patterns.some((p) => p.id === pattern.id)) {
+      return state.patterns;
     }
-    return state.patterns;
+    return commitWithRollback(state, (draft) => {
+      draft.patterns.push(pattern);
+      return draft.patterns;
+    });
   });
 }
 
@@ -455,16 +492,17 @@ export async function updatePatternSyncResult(
   result: { syncStatus: SyncStatus; lastSyncError?: string }
 ): Promise<CrossDealPattern | null> {
   return withStoreLock(async (state) => {
-    const pattern = state.patterns.find((p) => p.id === patternId);
-    if (!pattern) return null;
-    pattern.syncStatus = result.syncStatus;
-    if (result.lastSyncError) {
-      pattern.lastSyncError = result.lastSyncError;
-    } else {
-      delete pattern.lastSyncError;
-    }
-    await persistStoreState(state);
-    return pattern;
+    if (!state.patterns.some((p) => p.id === patternId)) return null;
+    return commitWithRollback(state, (draft) => {
+      const pattern = draft.patterns.find((p) => p.id === patternId)!;
+      pattern.syncStatus = result.syncStatus;
+      if (result.lastSyncError) {
+        pattern.lastSyncError = result.lastSyncError;
+      } else {
+        delete pattern.lastSyncError;
+      }
+      return pattern;
+    });
   });
 }
 
@@ -478,122 +516,136 @@ export async function addCallNote(
   deduplicated?: boolean;
 } | null> {
   return withStoreLock(async (state) => {
-    const account = state.accounts.find((item) => item.id === input.accountId);
-    if (!account) {
+    const existingAccount = state.accounts.find(
+      (item) => item.id === input.accountId
+    );
+    if (!existingAccount) {
       return null;
     }
 
     const normalizedClientRequestId = input.clientRequestId?.trim() || undefined;
     if (normalizedClientRequestId) {
-      const existing = account.calls.find(
+      const existing = existingAccount.calls.find(
         (c) => c.clientRequestId === normalizedClientRequestId
       );
       if (existing) {
-        return { call: existing, account, deduplicated: true };
+        return { call: existing, account: existingAccount, deduplicated: true };
       }
     }
 
-    const now = new Date().toISOString();
-    const maxCallNumber = account.calls.reduce(
-      (max, call) => Math.max(max, call.callNumber),
-      0
-    );
-    const callNumber = maxCallNumber + 1;
-    const date = input.date?.trim() || now.slice(0, 10);
-
-    const call: CallNote = {
-      id: crypto.randomUUID(),
-      accountId: input.accountId,
-      callNumber,
-      date,
-      title: input.title.trim(),
-      stakeholderName: input.stakeholderName.trim(),
-      stakeholderRole: input.stakeholderRole.trim(),
-      summary: input.summary.trim(),
-      pricingDiscussed: input.pricingDiscussed?.trim() || undefined,
-      objectionRaised: input.objectionRaised?.trim() || undefined,
-      objectionCategory: input.objectionCategory,
-      tacticUsed: input.tacticUsed?.trim() || undefined,
-      outcome: input.outcome.trim(),
-      nextStep: input.nextStep?.trim() || 'Follow up with stakeholder summary',
-      retainedToHindsight: input.retainedToHindsight ?? false,
-      syncStatus: input.syncStatus ?? 'pending_live',
-      clientRequestId: normalizedClientRequestId,
-      rawTranscript: input.rawTranscript?.trim() || undefined,
-    };
-
-    account.calls.push(call);
-
-    // Auto-upsert stakeholder from call if not already tracked
-    const normalizedName = call.stakeholderName.toLowerCase();
-    const existingStakeholder = account.stakeholders.find(
-      (s) => s.name.trim().toLowerCase() === normalizedName
-    );
-    if (!existingStakeholder) {
-      account.stakeholders.push({
-        id: `stk-${crypto.randomUUID().slice(0, 8)}`,
-        name: call.stakeholderName,
-        role: call.stakeholderRole,
-        stance: 'neutral',
-        priorities: [],
-        communicationPreference: 'Direct executive summaries and clear next steps.',
-      });
-    }
-
-    let updatedObjection: DealObjection | undefined;
-    let transition: ObjectionTransition | undefined;
-
-    if (input.resolvesObjectionId) {
-      const targetObj = account.objections.find(
-        (obj) => obj.id === input.resolvesObjectionId
+    return commitWithRollback(state, (draft) => {
+      const account = draft.accounts.find((item) => item.id === input.accountId)!;
+      const now = new Date().toISOString();
+      const maxCallNumber = account.calls.reduce(
+        (max, call) => Math.max(max, call.callNumber),
+        0
       );
-      if (targetObj) {
-        const toStatus: ObjectionStatus = input.resolutionStatus ?? 'closed';
-        const fromStatus = targetObj.status;
-        transition = {
-          fromStatus,
-          toStatus,
-          callNumber,
-          tacticUsed: call.tacticUsed || undefined,
-          updatedAt: now,
-        };
-        targetObj.status = toStatus;
-        targetObj.updatedAt = now;
-        if (call.tacticUsed) {
-          targetObj.resolutionTactic = call.tacticUsed;
-        }
-        if (toStatus === 'closed') {
-          targetObj.closedInCallNumber = callNumber;
-        } else {
-          delete targetObj.closedInCallNumber;
-        }
-        if (toStatus === 'mitigated') {
-          targetObj.mitigatedInCallNumber = callNumber;
-        }
-        targetObj.statusHistory = [...(targetObj.statusHistory ?? []), transition];
-        targetObj.syncStatus = 'pending_live';
-        delete targetObj.lastSyncError;
-        updatedObjection = targetObj;
-      }
-    } else if (call.objectionRaised) {
-      const newObj: DealObjection = {
-        id: `${input.accountId}-obj-${crypto.randomUUID().slice(0, 8)}`,
-        category: call.objectionCategory ?? 'pricing_budget',
-        title: call.objectionRaised,
-        detail: call.summary,
-        raisedBy: `${call.stakeholderName} (${call.stakeholderRole})`,
-        raisedInCallNumber: callNumber,
-        status: 'open',
-        resolutionTactic: call.tacticUsed,
-        updatedAt: now,
-        syncStatus: 'fallback_only',
-      };
-      account.objections.push(newObj);
-    }
+      const callNumber = maxCallNumber + 1;
+      const date = input.date?.trim() || now.slice(0, 10);
 
-    account.updatedAt = now;
-    await persistStoreState(state);
-    return { call, account, updatedObjection, transition };
+      const call: CallNote = {
+        id: crypto.randomUUID(),
+        accountId: input.accountId,
+        callNumber,
+        date,
+        title: input.title.trim(),
+        stakeholderName: input.stakeholderName.trim(),
+        stakeholderRole: input.stakeholderRole.trim(),
+        summary: input.summary.trim(),
+        pricingDiscussed: input.pricingDiscussed?.trim() || undefined,
+        objectionRaised: input.objectionRaised?.trim() || undefined,
+        objectionCategory: input.objectionCategory,
+        tacticUsed: input.tacticUsed?.trim() || undefined,
+        outcome: input.outcome.trim(),
+        nextStep: input.nextStep?.trim() || 'Follow up with stakeholder summary',
+        retainedToHindsight: input.retainedToHindsight ?? false,
+        syncStatus: input.syncStatus ?? 'pending_live',
+        clientRequestId: normalizedClientRequestId,
+        rawTranscript: input.rawTranscript?.trim() || undefined,
+      };
+
+      account.calls.push(call);
+
+      // Auto-upsert stakeholder from call if not already tracked
+      const normalizedName = call.stakeholderName.toLowerCase();
+      const existingStakeholder = account.stakeholders.find(
+        (s) => s.name.trim().toLowerCase() === normalizedName
+      );
+      if (!existingStakeholder) {
+        account.stakeholders.push({
+          id: `stk-${crypto.randomUUID().slice(0, 8)}`,
+          name: call.stakeholderName,
+          role: call.stakeholderRole,
+          stance: 'neutral',
+          priorities: [],
+          communicationPreference: 'Direct executive summaries and clear next steps.',
+        });
+      }
+
+      let updatedObjection: DealObjection | undefined;
+      let transition: ObjectionTransition | undefined;
+
+      if (input.resolvesObjectionId) {
+        const targetObj = account.objections.find(
+          (obj) => obj.id === input.resolvesObjectionId
+        );
+        if (targetObj) {
+          const toStatus: ObjectionStatus = input.resolutionStatus ?? 'closed';
+          const fromStatus = targetObj.status;
+          transition = {
+            fromStatus,
+            toStatus,
+            callNumber,
+            tacticUsed: call.tacticUsed || undefined,
+            updatedAt: now,
+          };
+          targetObj.status = toStatus;
+          targetObj.updatedAt = now;
+          if (call.tacticUsed) {
+            targetObj.resolutionTactic = call.tacticUsed;
+          }
+          if (toStatus === 'closed') {
+            targetObj.closedInCallNumber = callNumber;
+          } else {
+            delete targetObj.closedInCallNumber;
+          }
+          if (toStatus === 'mitigated') {
+            targetObj.mitigatedInCallNumber = callNumber;
+          } else if (toStatus === 'open') {
+            delete targetObj.mitigatedInCallNumber;
+          }
+          targetObj.statusHistory = [...(targetObj.statusHistory ?? []), transition];
+          targetObj.syncStatus = 'pending_live';
+          delete targetObj.lastSyncError;
+          updatedObjection = targetObj;
+        }
+      }
+
+      // Create any distinct new objection even if this call also resolved an existing one
+      if (
+        call.objectionRaised &&
+        (!updatedObjection ||
+          call.objectionRaised.trim().toLowerCase() !==
+            updatedObjection.title.trim().toLowerCase())
+      ) {
+        const newObj: DealObjection = {
+          id: `${input.accountId}-obj-${crypto.randomUUID().slice(0, 8)}`,
+          category: call.objectionCategory ?? 'pricing_budget',
+          title: call.objectionRaised,
+          detail: call.summary,
+          raisedBy: `${call.stakeholderName} (${call.stakeholderRole})`,
+          raisedInCallNumber: callNumber,
+          status: 'open',
+          resolutionTactic: call.tacticUsed,
+          updatedAt: now,
+          syncStatus: 'fallback_only',
+        };
+        account.objections.push(newObj);
+      }
+
+      account.updatedAt = now;
+      return { call, account, updatedObjection, transition };
+    });
   });
 }
 
@@ -607,20 +659,21 @@ export async function updateCallSyncResult(
   }
 ): Promise<CallNote | null> {
   return withStoreLock(async (state) => {
-    const account = state.accounts.find((a) => a.id === accountId);
-    const call = account?.calls.find((c) => c.id === callId);
-    if (!call) return null;
+    const existingAccount = state.accounts.find((a) => a.id === accountId);
+    if (!existingAccount?.calls.some((c) => c.id === callId)) return null;
 
-    call.syncStatus = result.syncStatus;
-    call.retainedToHindsight = result.retainedToHindsight;
-    if (result.lastSyncError) {
-      call.lastSyncError = result.lastSyncError;
-    } else {
-      delete call.lastSyncError;
-    }
-
-    await persistStoreState(state);
-    return call;
+    return commitWithRollback(state, (draft) => {
+      const account = draft.accounts.find((a) => a.id === accountId)!;
+      const call = account.calls.find((c) => c.id === callId)!;
+      call.syncStatus = result.syncStatus;
+      call.retainedToHindsight = result.retainedToHindsight;
+      if (result.lastSyncError) {
+        call.lastSyncError = result.lastSyncError;
+      } else {
+        delete call.lastSyncError;
+      }
+      return call;
+    });
   });
 }
 
@@ -634,60 +687,98 @@ export async function updateObjectionStatus(
       objection: DealObjection;
       account: DealAccount;
       transition: ObjectionTransition;
+      changed: boolean;
     }
   | { ok: false; code: 'account_not_found' | 'objection_not_found' }
 > {
   return withStoreLock(async (state) => {
-    const account = state.accounts.find((item) => item.id === accountId);
-    if (!account) {
+    const existingAccount = state.accounts.find((item) => item.id === accountId);
+    if (!existingAccount) {
       return { ok: false, code: 'account_not_found' };
     }
 
-    const objection = account.objections.find((obj) => obj.id === objectionId);
-    if (!objection) {
+    const existingObjection = existingAccount.objections.find(
+      (obj) => obj.id === objectionId
+    );
+    if (!existingObjection) {
       return { ok: false, code: 'objection_not_found' };
     }
 
-    const now = new Date().toISOString();
-    const fromStatus = objection.status;
-    const toStatus = input.status;
-    const tactic = input.resolutionTactic?.trim() || undefined;
-    const fallbackCallNum =
-      input.callNumber ?? (account.calls.length > 0 ? account.calls.length : 1);
+    const hasTacticInput = input.resolutionTactic !== undefined;
+    const nextTactic = hasTacticInput
+      ? input.resolutionTactic!.trim() || undefined
+      : existingObjection.resolutionTactic;
+    const statusChanged = existingObjection.status !== input.status;
+    const tacticChanged =
+      hasTacticInput && nextTactic !== existingObjection.resolutionTactic;
 
-    const transition: ObjectionTransition = {
-      fromStatus,
-      toStatus,
-      callNumber: input.callNumber,
-      tacticUsed: tactic,
-      updatedAt: now,
-    };
-
-    objection.status = toStatus;
-    objection.updatedAt = now;
-    if (tactic) {
-      objection.resolutionTactic = tactic;
+    if (!statusChanged && !tacticChanged) {
+      const latest = existingObjection.statusHistory?.[
+        existingObjection.statusHistory.length - 1
+      ] ?? {
+        fromStatus: existingObjection.status,
+        toStatus: existingObjection.status,
+        callNumber: input.callNumber,
+        tacticUsed: existingObjection.resolutionTactic,
+        updatedAt: existingObjection.updatedAt ?? new Date().toISOString(),
+      };
+      return {
+        ok: true,
+        objection: existingObjection,
+        account: existingAccount,
+        transition: latest,
+        changed: false,
+      };
     }
 
-    if (toStatus === 'closed') {
-      objection.closedInCallNumber =
-        input.callNumber ?? objection.closedInCallNumber ?? fallbackCallNum;
-    } else {
-      delete objection.closedInCallNumber;
-    }
+    return commitWithRollback(state, (draft) => {
+      const account = draft.accounts.find((item) => item.id === accountId)!;
+      const objection = account.objections.find((obj) => obj.id === objectionId)!;
+      const now = new Date().toISOString();
+      const fromStatus = objection.status;
+      const toStatus = input.status;
+      const fallbackCallNum =
+        input.callNumber ?? (account.calls.length > 0 ? account.calls.length : 1);
 
-    if (toStatus === 'mitigated') {
-      objection.mitigatedInCallNumber =
-        input.callNumber ?? objection.mitigatedInCallNumber ?? fallbackCallNum;
-    }
+      const transition: ObjectionTransition = {
+        fromStatus,
+        toStatus,
+        callNumber: input.callNumber,
+        tacticUsed: hasTacticInput ? nextTactic : undefined,
+        updatedAt: now,
+      };
 
-    objection.statusHistory = [...(objection.statusHistory ?? []), transition];
-    objection.syncStatus = 'pending_live';
-    delete objection.lastSyncError;
-    account.updatedAt = now;
+      objection.status = toStatus;
+      objection.updatedAt = now;
+      if (hasTacticInput) {
+        if (nextTactic) {
+          objection.resolutionTactic = nextTactic;
+        } else {
+          delete objection.resolutionTactic;
+        }
+      }
 
-    await persistStoreState(state);
-    return { ok: true, objection, account, transition };
+      if (toStatus === 'closed') {
+        objection.closedInCallNumber =
+          input.callNumber ?? objection.closedInCallNumber ?? fallbackCallNum;
+      } else {
+        delete objection.closedInCallNumber;
+      }
+
+      if (toStatus === 'mitigated') {
+        objection.mitigatedInCallNumber =
+          input.callNumber ?? objection.mitigatedInCallNumber ?? fallbackCallNum;
+      } else if (toStatus === 'open') {
+        delete objection.mitigatedInCallNumber;
+      }
+
+      objection.statusHistory = [...(objection.statusHistory ?? []), transition];
+      objection.syncStatus = 'pending_live';
+      delete objection.lastSyncError;
+      account.updatedAt = now;
+
+      return { ok: true as const, objection, account, transition, changed: true };
+    });
   });
 }
 
@@ -697,93 +788,97 @@ export async function updateObjectionSyncResult(
   result: { syncStatus: SyncStatus; lastSyncError?: string }
 ): Promise<DealObjection | null> {
   return withStoreLock(async (state) => {
-    const account = state.accounts.find((a) => a.id === accountId);
-    const objection = account?.objections.find((o) => o.id === objectionId);
-    if (!objection) return null;
-
-    objection.syncStatus = result.syncStatus;
-    if (result.lastSyncError) {
-      objection.lastSyncError = result.lastSyncError;
-    } else {
-      delete objection.lastSyncError;
+    const existingAccount = state.accounts.find((a) => a.id === accountId);
+    if (!existingAccount?.objections.some((o) => o.id === objectionId)) {
+      return null;
     }
 
-    await persistStoreState(state);
-    return objection;
+    return commitWithRollback(state, (draft) => {
+      const account = draft.accounts.find((a) => a.id === accountId)!;
+      const objection = account.objections.find((o) => o.id === objectionId)!;
+      objection.syncStatus = result.syncStatus;
+      if (result.lastSyncError) {
+        objection.lastSyncError = result.lastSyncError;
+      } else {
+        delete objection.lastSyncError;
+      }
+      return objection;
+    });
   });
 }
 
 export async function resetExampleData(
   scope: 'examples' | 'all' = 'examples'
 ): Promise<DealMemoryStoreState> {
-  return withStoreLock(async (state) => {
-    const freshExamples = createInitialAccounts();
-    const freshPatterns = createInitialPatterns();
+  return withStoreLock(async (state) =>
+    commitWithRollback(state, (draft) => {
+      const freshExamples = createInitialAccounts();
+      const freshPatterns = createInitialPatterns();
 
-    if (scope === 'all') {
-      state.accounts = freshExamples;
-      state.patterns = freshPatterns;
-      state.lastSeedMode = 'not_seeded';
-      state.seededStage = null;
-      state.hindsightSeededAt = null;
-    } else {
-      const userAccounts = state.accounts.filter(
-        (account) => account.origin === 'user'
-      );
-      const userPatterns = state.patterns.filter(
-        (pattern) => pattern.origin === 'user'
-      );
-      state.accounts = [...freshExamples, ...userAccounts];
-      state.patterns = [...freshPatterns, ...userPatterns];
-    }
-
-    await persistStoreState(state);
-    return state;
-  });
+      if (scope === 'all') {
+        draft.accounts = freshExamples;
+        draft.patterns = freshPatterns;
+        draft.lastSeedMode = 'not_seeded';
+        draft.seededStage = null;
+        draft.hindsightSeededAt = null;
+      } else {
+        const userAccounts = draft.accounts.filter(
+          (account) => account.origin === 'user'
+        );
+        const userPatterns = draft.patterns.filter(
+          (pattern) => pattern.origin === 'user'
+        );
+        draft.accounts = [...freshExamples, ...userAccounts];
+        draft.patterns = [...freshPatterns, ...userPatterns];
+      }
+      return draft;
+    })
+  );
 }
 
 export async function markSeeded(
   mode: MemoryMode,
   stageCallLimit?: 1 | 5 | 20
 ): Promise<DealMemoryStoreState> {
-  return withStoreLock(async (state) => {
-    state.lastSeedMode = mode;
-    state.seededStage = stageCallLimit ?? 20;
-    state.hindsightSeededAt = new Date().toISOString();
+  return withStoreLock(async (state) =>
+    commitWithRollback(state, (draft) => {
+      draft.lastSeedMode = mode;
+      draft.seededStage = stageCallLimit ?? 20;
+      draft.hindsightSeededAt = new Date().toISOString();
 
-    for (const account of state.accounts) {
-      if (account.origin !== 'example') {
-        continue;
-      }
-      for (const call of account.calls) {
-        if (stageCallLimit === undefined || call.callNumber <= stageCallLimit) {
-          call.retainedToHindsight = true;
-          call.syncStatus = mode === 'live' ? 'synced_live' : 'fallback_only';
-          delete call.lastSyncError;
-        } else {
-          call.retainedToHindsight = false;
-          call.syncStatus = 'fallback_only';
+      for (const account of draft.accounts) {
+        if (account.origin !== 'example') {
+          continue;
+        }
+        for (const call of account.calls) {
+          if (stageCallLimit === undefined || call.callNumber <= stageCallLimit) {
+            call.retainedToHindsight = true;
+            call.syncStatus = mode === 'live' ? 'synced_live' : 'fallback_only';
+            delete call.lastSyncError;
+          } else {
+            call.retainedToHindsight = false;
+            call.syncStatus = 'fallback_only';
+          }
+        }
+        for (const obj of account.objections) {
+          obj.syncStatus = mode === 'live' ? 'synced_live' : 'fallback_only';
         }
       }
-      for (const obj of account.objections) {
-        obj.syncStatus = mode === 'live' ? 'synced_live' : 'fallback_only';
-      }
-    }
 
-    for (const pattern of state.patterns) {
-      if (pattern.origin === 'user') {
-        continue;
+      for (const pattern of draft.patterns) {
+        if (pattern.origin === 'user') {
+          continue;
+        }
+        if (stageCallLimit === undefined || stageCallLimit >= 20) {
+          pattern.syncStatus = mode === 'live' ? 'synced_live' : 'fallback_only';
+        } else {
+          pattern.syncStatus = 'fallback_only';
+        }
       }
-      if (stageCallLimit === undefined || stageCallLimit >= 20) {
-        pattern.syncStatus = mode === 'live' ? 'synced_live' : 'fallback_only';
-      } else {
-        pattern.syncStatus = 'fallback_only';
-      }
-    }
 
-    await persistStoreState(state);
-    return state;
-  });
+      return draft;
+    })
+  );
 }
 
 export function listPendingSyncItems(
@@ -843,9 +938,11 @@ export function getStorageDiagnostics(): StorageDiagnostics {
   const pending = listPendingSyncItems();
 
   return {
+    driver: 'local_json',
     dataDir,
     filePath,
     schemaVersion: state.schemaVersion,
+    lastSavedAt: state.lastSavedAt ?? null,
     exampleAccountCount,
     customAccountCount,
     archivedAccountCount,

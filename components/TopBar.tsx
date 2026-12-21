@@ -101,7 +101,27 @@ export default function TopBar({
 
         <div className="flex items-center gap-2.5">
           {activeAccountOrigin === 'example' ? (
-            <div className="hidden items-center gap-2 sm:flex">
+            <>
+              <div className="sm:hidden">
+                <label htmlFor="mobile-stage-select" className="sr-only">
+                  Example Replay Stage
+                </label>
+                <select
+                  id="mobile-stage-select"
+                  value={stageCallLimit}
+                  onChange={(e) =>
+                    onSelectStage(Number(e.target.value) as StagePreset)
+                  }
+                  className="max-w-[145px] truncate rounded-lg border border-white/[0.08] bg-zinc-900 px-2 py-1.5 text-[11px] font-medium text-zinc-200 focus:border-emerald-500/50 focus:outline-none"
+                >
+                  {STAGE_OPTIONS.map((option) => (
+                    <option key={option.stage} value={option.stage}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="hidden items-center gap-2 sm:flex">
               <span className="text-[11px] font-medium text-zinc-500">
                 Example Replay
               </span>
@@ -130,6 +150,7 @@ export default function TopBar({
                 })}
               </div>
             </div>
+            </>
           ) : (
             <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-300">
               All Logged Calls
@@ -183,7 +204,7 @@ export default function TopBar({
               Hindsight: <span className="text-zinc-300">deal-{selectedAccountId}</span>
             </span>
           </span>
-          <span className="text-zinc-600">•</span>
+          <span className="hidden text-zinc-600 sm:inline">•</span>
           <span className="hidden truncate sm:inline">
             Groq: <span className="text-zinc-300">{primaryModel}</span>
           </span>

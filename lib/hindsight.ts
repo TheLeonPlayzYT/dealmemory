@@ -7,7 +7,6 @@ import {
 import {
   getAccount,
   getPatterns,
-  getStoreState,
   listPendingSyncItems,
   updateCallSyncResult,
   updateObjectionSyncResult,
@@ -143,17 +142,9 @@ function tokenizeQuery(text: string): string[] {
 }
 
 function buildEntriesFromStore(bankId: string): FallbackEntry[] {
-  const state = getStoreState();
-
   if (bankId === PLAYBOOK_BANK_ID) {
     const patterns = getPatterns();
-    const seededStage = state.seededStage;
-    const visiblePatterns =
-      seededStage !== undefined && seededStage !== null && seededStage < 20
-        ? patterns.filter((p) => p.origin === 'user')
-        : patterns;
-
-    return visiblePatterns.map((pattern) => ({
+    return patterns.map((pattern) => ({
       id: pattern.id,
       documentId: pattern.id,
       content: [
@@ -184,19 +175,8 @@ function buildEntriesFromStore(bankId: string): FallbackEntry[] {
   }
 
   const entries: FallbackEntry[] = [];
-  const seededStage = state.seededStage;
 
   for (const call of account.calls) {
-    if (
-      account.origin === 'example' &&
-      seededStage !== undefined &&
-      seededStage !== null &&
-      call.callNumber <= 6 &&
-      call.callNumber > seededStage
-    ) {
-      continue;
-    }
-
     const docId = `${bankId}-call-${
       account.origin === 'example' && call.callNumber <= 6
         ? call.callNumber
@@ -364,7 +344,7 @@ export async function ensureBank(
 export async function retain(
   bankId: string,
   items: RetainItem[],
-  options?: { timeoutMs?: number }
+  options?: { timeoutMs?: number; skipEnsureBank?: boolean }
 ): Promise<{
   ok: boolean;
   mode: MemoryMode;
@@ -391,7 +371,9 @@ export async function retain(
   }
 
   const timeoutMs = options?.timeoutMs ?? 30000;
-  const ensureResult = await ensureBank(bankId, Math.min(timeoutMs, 12000));
+  const ensureResult = options?.skipEnsureBank
+    ? { ok: true as const, warning: undefined as string | undefined }
+    : await ensureBank(bankId, Math.min(timeoutMs, 12000));
 
   try {
     const res = await fetch(
@@ -453,6 +435,68 @@ export async function retain(
   }
 }
 
+function cleanRecalledFactText(text: string): string {
+  // Strip trailing Hindsight Cloud temporal/entity annotations while leaving structured fields intact
+  let cleaned = text.trim();
+  const suffixRe = /\s*\|\s*(?:When|Involving|Context):\s*[^|]*$/i;
+  while (suffixRe.test(cleaned)) {
+    cleaned = cleaned.replace(suffixRe, '').trim();
+  }
+  return cleaned;
+}
+
+function jaccardSimilarity(a: string[], b: string[]): number {
+  if (a.length === 0 || b.length === 0) return 0;
+  const setA = new Set(a);
+  const setB = new Set(b);
+  let intersection = 0;
+  for (const token of setA) {
+    if (setB.has(token)) intersection += 1;
+  }
+  const union = setA.size + setB.size - intersection;
+  return union > 0 ? intersection / union : 0;
+}
+
+function deduplicateRecalledFacts(facts: RecalledFact[]): RecalledFact[] {
+  const kept: Array<{ fact: RecalledFact; norm: string; tokens: string[] }> = [];
+
+  // Prefer higher-scored facts first (preserving original order on ties)
+  const ordered = facts
+    .map((fact, idx) => ({ fact, idx }))
+    .sort((a, b) => {
+      const scoreDiff = (b.fact.score ?? -1) - (a.fact.score ?? -1);
+      if (scoreDiff !== 0) return scoreDiff;
+      return a.idx - b.idx;
+    });
+
+  for (const { fact } of ordered) {
+    const norm = fact.text
+      .toLowerCase()
+      .replace(/\[call\s*#\d+\]/gi, '')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!norm) continue;
+    const tokens = tokenizeQuery(norm);
+
+    const existingIdx = kept.findIndex((entry) => {
+      if (entry.norm === norm) return true;
+      return jaccardSimilarity(entry.tokens, tokens) >= 0.78;
+    });
+
+    if (existingIdx === -1) {
+      kept.push({ fact, norm, tokens });
+    } else if (
+      fact.text.length > kept[existingIdx].fact.text.length &&
+      (fact.score ?? 0) >= (kept[existingIdx].fact.score ?? 0)
+    ) {
+      kept[existingIdx] = { fact, norm, tokens };
+    }
+  }
+
+  return kept.map((entry) => entry.fact);
+}
+
 export async function recall(
   bankId: string,
   query: string,
@@ -512,13 +556,16 @@ export async function recall(
           ? data.items
           : [];
 
-    const mapped: RecalledFact[] = rawList
+    const mappedRaw: RecalledFact[] = rawList
       .map((entry, idx): RecalledFact | null => {
         if (!entry || typeof entry !== 'object') return null;
         const record = entry as Record<string, unknown>;
-        const text = String(
+        const rawText = String(
           record.text ?? record.content ?? record.fact ?? ''
         ).trim();
+        const text = rawText.includes('[CROSS_DEAL_PATTERN]')
+          ? rawText
+          : cleanRecalledFactText(rawText);
         if (!text) return null;
 
         const metadata =
@@ -544,8 +591,9 @@ export async function recall(
           metadata,
         };
       })
-      .filter((item): item is RecalledFact => item !== null)
-      .slice(0, limit);
+      .filter((item): item is RecalledFact => item !== null);
+
+    const mapped = deduplicateRecalledFacts(mappedRaw).slice(0, limit);
 
     recordHindsightTelemetry('live');
     return {
@@ -666,38 +714,50 @@ export async function resetHindsightDemoMemory(
   const warnings: string[] = [];
   let hadLiveError = false;
 
-  for (const bankId of bankIds) {
-    try {
-      const delRes = await fetch(
-        `${config.baseUrl}/v1/default/banks/${encodeURIComponent(bankId)}`,
-        {
-          method: 'DELETE',
-          headers: buildHeaders(config.apiKey),
-          signal: AbortSignal.timeout(12000),
-        }
-      );
+  const results = await Promise.all(
+    bankIds.map(async (bankId) => {
+      const bankWarnings: string[] = [];
+      let bankError = false;
 
-      if (!delRes.ok && delRes.status !== 404 && delRes.status !== 405) {
-        const detail = await delRes.text().catch(() => '');
-        hadLiveError = true;
-        warnings.push(
-          `Hindsight delete(${bankId}) returned ${delRes.status}: ${detail.slice(0, 140)}`
+      try {
+        const delRes = await fetch(
+          `${config.baseUrl}/v1/default/banks/${encodeURIComponent(bankId)}`,
+          {
+            method: 'DELETE',
+            headers: buildHeaders(config.apiKey),
+            signal: AbortSignal.timeout(12000),
+          }
+        );
+
+        if (!delRes.ok && delRes.status !== 404 && delRes.status !== 405) {
+          const detail = await delRes.text().catch(() => '');
+          bankError = true;
+          bankWarnings.push(
+            `Hindsight delete(${bankId}) returned ${delRes.status}: ${detail.slice(0, 140)}`
+          );
+        }
+      } catch (err) {
+        bankError = true;
+        bankWarnings.push(
+          `Hindsight delete(${bankId}) error: ${
+            err instanceof Error ? err.message : String(err)
+          }`
         );
       }
-    } catch (err) {
-      hadLiveError = true;
-      warnings.push(
-        `Hindsight delete(${bankId}) error: ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
-    }
 
-    const ensured = await ensureBank(bankId);
-    if (!ensured.ok && ensured.warning) {
-      hadLiveError = true;
-      warnings.push(ensured.warning);
-    }
+      const ensured = await ensureBank(bankId);
+      if (!ensured.ok && ensured.warning) {
+        bankError = true;
+        bankWarnings.push(ensured.warning);
+      }
+
+      return { bankError, bankWarnings };
+    })
+  );
+
+  for (const res of results) {
+    if (res.bankError) hadLiveError = true;
+    warnings.push(...res.bankWarnings);
   }
 
   const mode: MemoryMode = hadLiveError ? 'fallback' : 'live';
@@ -710,10 +770,7 @@ export async function resetHindsightDemoMemory(
   };
 }
 
-export async function retainPlaybookPattern(
-  pattern: CrossDealPattern,
-  options?: { timeoutMs?: number }
-) {
+export function buildPlaybookRetainItem(pattern: CrossDealPattern): RetainItem {
   const content = [
     `[CROSS_DEAL_PATTERN] industry=${pattern.industry}`,
     `persona=${pattern.persona}`,
@@ -723,22 +780,23 @@ export async function retainPlaybookPattern(
     `deals=${pattern.sourceDealCount ?? 1}`,
   ].join(' | ');
 
-  return retain(
-    PLAYBOOK_BANK_ID,
-    [
-      {
-        content,
-        context: 'cross_deal_pattern',
-        timestamp: new Date().toISOString(),
-        documentId: pattern.id,
-        metadata: {
-          type: 'cross_deal_pattern',
-          ...pattern,
-        },
-      },
-    ],
-    options
-  );
+  return {
+    content,
+    context: 'cross_deal_pattern',
+    timestamp: new Date().toISOString(),
+    documentId: pattern.id,
+    metadata: {
+      type: 'cross_deal_pattern',
+      ...pattern,
+    },
+  };
+}
+
+export async function retainPlaybookPattern(
+  pattern: CrossDealPattern,
+  options?: { timeoutMs?: number; skipEnsureBank?: boolean }
+) {
+  return retain(PLAYBOOK_BANK_ID, [buildPlaybookRetainItem(pattern)], options);
 }
 
 export async function retainCallNote(
@@ -1078,6 +1136,7 @@ export function parsePatternsFromRecall(
 ): CrossDealPattern[] {
   const results: CrossDealPattern[] = [];
   const seenIds = new Set<string>();
+  const unmatchedFacts: RecalledFact[] = [];
 
   for (const fact of facts) {
     const tier1 = parsePipePattern(fact);
@@ -1098,17 +1157,39 @@ export function parsePatternsFromRecall(
       continue;
     }
 
-    if (!seenIds.has(fact.id)) {
-      seenIds.add(fact.id);
-      results.push({
-        id: fact.id,
-        industry: 'Cross-Deal',
-        persona: 'Executive / Buyer',
-        objection: 'Recalled Insight',
-        tactic: fact.text,
-        outcome: 'Verified via Hindsight Recall',
-      });
-    }
+    unmatchedFacts.push(fact);
+  }
+
+  // Only emit Tier 3 fallback cards for facts that do not duplicate an already-matched pattern
+  const matchedTokenSets = results.map((p) =>
+    tokenizeQuery(`${p.industry} ${p.persona} ${p.objection} ${p.tactic} ${p.outcome}`)
+  );
+
+  for (const fact of unmatchedFacts) {
+    if (seenIds.has(fact.id)) continue;
+    const factTokens = tokenizeQuery(fact.text);
+    const overlapsMatched = matchedTokenSets.some((existingTokens) => {
+      if (factTokens.length === 0) return true;
+      const existingSet = new Set(existingTokens);
+      let hits = 0;
+      for (const token of factTokens) {
+        if (existingSet.has(token)) hits += 1;
+      }
+      return hits / factTokens.length >= 0.4;
+    });
+
+    if (overlapsMatched) continue;
+
+    seenIds.add(fact.id);
+    results.push({
+      id: fact.id,
+      industry: 'Cross-Deal',
+      persona: 'Executive / Buyer',
+      objection: 'Recalled Insight',
+      tactic: cleanRecalledFactText(fact.text),
+      outcome: 'Verified via Hindsight Recall',
+    });
+    matchedTokenSets.push(factTokens);
   }
 
   return results;

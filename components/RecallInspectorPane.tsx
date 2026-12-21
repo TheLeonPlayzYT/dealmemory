@@ -2,6 +2,7 @@
 
 import React from 'react';
 import { BookOpen, Database, Globe2, Lock, ShieldOff, Sparkles } from 'lucide-react';
+import FormattedMarkdown from '@/components/FormattedMarkdown';
 import type { StagePreset } from '@/components/TopBar';
 import type { AccountId, CopilotResponse, DealOrigin } from '@/types/deal';
 
@@ -91,9 +92,9 @@ export default function RecallInspectorPane({
               </h3>
               <div className="rounded-xl border border-white/[0.08] bg-zinc-900/60 p-3 text-xs leading-relaxed text-zinc-300">
                 {inspectedResponse.reflectionSummary ? (
-                  <p className="whitespace-pre-line">
-                    {inspectedResponse.reflectionSummary}
-                  </p>
+                  <FormattedMarkdown
+                    content={inspectedResponse.reflectionSummary}
+                  />
                 ) : (
                   <p className="text-zinc-500">No reflection returned at this stage.</p>
                 )}

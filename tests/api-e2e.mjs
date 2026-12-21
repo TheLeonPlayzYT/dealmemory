@@ -80,8 +80,8 @@ async function main() {
         'Missing Reset Example Deals button'
       );
       assert.ok(
-        html.includes('Compare Before vs. After'),
-        'Missing Compare Before vs. After button'
+        html.includes('Compare Side-by-Side'),
+        'Missing Compare Side-by-Side button'
       );
       assert.ok(
         html.includes('Call 1: Cold Start'),

@@ -271,6 +271,7 @@ function buildMemoryGroundedPrompt(input: GenerateCopilotInput): {
       'Treat the Authoritative Objection Statuses section as the source of truth: focus strategy on Active (OPEN / MITIGATED) objections and do NOT treat Settled (CLOSED) objections as active blockers.',
       'Explicitly cite stakeholder names, past call objections/resolutions, pricing context, and proven cross-deal tactics when present.',
       'Keep output crisp, structured with clear markdown headings or bullets, and immediately usable by an Account Executive.',
+      'Be concise (aim for under 500 words) so the response finishes cleanly without filler.',
     ].join(' '),
     user: [
       `Task: ${taskLabel}`,
@@ -535,9 +536,9 @@ async function callGroqModel(
         model,
         messages,
         temperature: options?.temperature ?? 0.35,
-        max_tokens: options?.maxTokens ?? 2048,
+        max_tokens: options?.maxTokens ?? 6144,
       }),
-      signal: AbortSignal.timeout(options?.timeoutMs ?? 20000),
+      signal: AbortSignal.timeout(options?.timeoutMs ?? 30000),
     });
 
     if (!res.ok) {
@@ -550,13 +551,22 @@ async function callGroqModel(
 
     const data = (await res.json()) as {
       choices?: Array<{
+        finish_reason?: string | null;
         message?: {
           content?: string | null;
         };
       }>;
     };
 
-    const rawContent = data.choices?.[0]?.message?.content;
+    const choice = data.choices?.[0];
+    if (choice?.finish_reason === 'length') {
+      return {
+        ok: false,
+        reason: `Groq model ${model} truncated output (finish_reason=length).`,
+      };
+    }
+
+    const rawContent = choice?.message?.content;
     if (typeof rawContent !== 'string') {
       return {
         ok: false,
@@ -991,8 +1001,8 @@ export async function extractCallFromRawText({
   for (const model of candidates) {
     const res = await callGroqModel(apiKey, model, messages, {
       temperature: 0.15,
-      maxTokens: 1536,
-      timeoutMs: 20000,
+      maxTokens: 4096,
+      timeoutMs: 30000,
     });
     if (!res.ok) {
       warnings.push(res.reason);

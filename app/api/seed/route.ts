@@ -3,10 +3,10 @@ import { formatCallContent, toIsoTimestamp } from '@/lib/format';
 import {
   PLAYBOOK_BANK_ID,
   accountBankId,
+  buildPlaybookRetainItem,
   isHindsightConfigured,
   resetHindsightDemoMemory,
   retain,
-  retainPlaybookPattern,
   type RetainItem,
 } from '@/lib/hindsight';
 import {
@@ -111,30 +111,35 @@ export async function POST(request: Request) {
 
   let callsSeeded = 0;
 
-  for (const account of exampleAccounts) {
-    const bankId = accountBankId(account.id);
-    const eligibleCalls = account.calls.filter(
-      (call) => call.callNumber <= stage
-    );
+  const accountRetainResults = await Promise.all(
+    exampleAccounts.map(async (account) => {
+      const bankId = accountBankId(account.id);
+      const eligibleCalls = account.calls.filter(
+        (call) => call.callNumber <= stage
+      );
 
-    if (eligibleCalls.length === 0) {
-      continue;
-    }
+      if (eligibleCalls.length === 0) {
+        return null;
+      }
 
-    const items: RetainItem[] = eligibleCalls.map((call) => ({
-      content: formatCallContent(account, call),
-      context: `callNumber:${call.callNumber}`,
-      timestamp: toIsoTimestamp(call.date),
-      documentId: `${bankId}-call-${call.callNumber}`,
-      metadata: {
-        accountId: account.id,
-        callNumber: call.callNumber,
-      },
-    }));
+      const items: RetainItem[] = eligibleCalls.map((call) => ({
+        content: formatCallContent(account, call),
+        context: `callNumber:${call.callNumber}`,
+        timestamp: toIsoTimestamp(call.date),
+        documentId: `${bankId}-call-${call.callNumber}`,
+        metadata: {
+          accountId: account.id,
+          callNumber: call.callNumber,
+        },
+      }));
 
-    const retainResult = await retain(bankId, items);
+      return retain(bankId, items, { skipEnsureBank: true });
+    })
+  );
+
+  for (const retainResult of accountRetainResults) {
+    if (!retainResult) continue;
     callsSeeded += retainResult.retainedCount;
-
     if (retainResult.warning) {
       warnings.push(retainResult.warning);
     }
@@ -148,19 +153,21 @@ export async function POST(request: Request) {
     const examplePatterns = store.patterns.filter(
       (pattern) => pattern.origin !== 'user'
     );
-    const patternResults = await Promise.all(
-      examplePatterns.map((pattern) => retainPlaybookPattern(pattern))
-    );
-
-    for (const res of patternResults) {
-      if (res.warning) {
-        warnings.push(res.warning);
+    if (examplePatterns.length > 0) {
+      const patternItems = examplePatterns.map((pattern) =>
+        buildPlaybookRetainItem(pattern)
+      );
+      const patternResult = await retain(PLAYBOOK_BANK_ID, patternItems, {
+        skipEnsureBank: true,
+      });
+      if (patternResult.warning) {
+        warnings.push(patternResult.warning);
       }
-      if (res.mode !== 'live') {
+      if (patternResult.mode !== 'live') {
         allLive = false;
       }
+      patternsSeeded = examplePatterns.length;
     }
-    patternsSeeded = examplePatterns.length;
   }
 
   const mode: MemoryMode = allLive ? 'live' : 'fallback';
